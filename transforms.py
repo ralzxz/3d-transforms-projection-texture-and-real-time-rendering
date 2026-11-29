@@ -94,6 +94,12 @@ def viewport(ndc, w, h):
     return np.c_[x, y, ndc[:, 2]]
 
 
+def normal_matrix(M):
+    """3x3 inverse-transpose of M's upper-left 3x3 linear part: (M^{-1})^T.
+    Preserves surface perpendicularity under non-uniform scaling."""
+    return np.linalg.inv(M[:3, :3]).T
+
+
 def perspective_divide_2d(p3, d):
     """The bare similar-triangles projection used in Example E1: a point in
     front of a pinhole at the origin (camera looks down -z, so p3.z < 0)

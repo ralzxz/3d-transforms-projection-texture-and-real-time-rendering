@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 
 import numpy as np
 
-from transforms import perspective, look_at, rot_y, translate, scale
+from transforms import perspective, look_at, rot_y, translate, scale, normal_matrix
 from objio import load_obj
 from ppm_io import read_ppm, write_ppm
 from srgb import srgb_to_linear, linear_to_srgb
@@ -111,11 +112,13 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
            eye=(2.6, 2.0, 3.4), center=(0, 0.7, 0), fovy=45.0,
            near=1.0, far=14.0, light_dir=(0.4, 0.9, 0.6), ambient=0.15,
            cull_back=False, depth_bits=None, perspective_correct=True,
-           use_mipmap=False, mip_levels=4):
+           use_mipmap=False, mip_levels=4, normal_mode="world", stats=None):
     """depth_bits: if set, the stored depth is quantised to that many bits
     (a low-precision depth buffer) -- used to make z-fighting reproducible.
     perspective_correct: if False, uses naive screen-space linear UV (PS1 warp).
-    use_mipmap: if True, builds a gamma-correct mip pyramid and uses trilinear LOD."""
+    use_mipmap: if True, builds a gamma-correct mip pyramid and uses trilinear LOD.
+    normal_mode: 'world' | 'inv_transpose' | 'naive_m3' (for non-uniform scale pitfall)."""
+    t0 = time.perf_counter()
     if model is None:
         model = np.eye(4)
     eye_pos = np.asarray(eye, float)
@@ -123,6 +126,8 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
     V = look_at(eye, center)
     world = (model @ np.c_[mesh.positions, np.ones(len(mesh.positions))].T).T[:, :3]
     clip = (P @ V @ model @ np.c_[mesh.positions, np.ones(len(mesh.positions))].T).T  # (Vn,4)
+
+    n_mat = normal_matrix(model) if normal_mode == "inv_transpose" else model[:3, :3]
 
     tris_pos = mesh.faces                      # (F,3) position idx
     tris_uv = mesh.triangle_uvs()              # (F,3,2)
@@ -138,13 +143,21 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
     color = np.zeros((h, w, 3), np.float64)
     depth = np.full((h, w), np.inf)
     filled = 0
+    tris_culled = 0
+    tris_drawn = 0
+    frags_inside = 0
 
     for fi in range(len(tris_pos)):
         vidx = tris_pos[fi]
         vc = clip[vidx]                        # (3,4)
         # flat normal + Lambert term in world space
         wp = world[vidx]
-        nrm = np.cross(wp[1] - wp[0], wp[2] - wp[0])
+        if normal_mode == "world":
+            nrm = np.cross(wp[1] - wp[0], wp[2] - wp[0])
+        else:
+            op = mesh.positions[vidx]
+            n_obj = np.cross(op[1] - op[0], op[2] - op[0])
+            nrm = n_mat @ n_obj
         nl = np.linalg.norm(nrm)
         if nl < 1e-12:
             continue
@@ -181,8 +194,10 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
             if area == 0:
                 continue
             if cull_back and area > 0:          # screen y-down: front faces have area<0
+                tris_culled += 1
                 continue
 
+            tris_drawn += 1
             ys, xs = np.mgrid[miny:maxy + 1, minx:maxx + 1]
             px = xs + 0.5; py = ys + 0.5
             # edge functions, normalised by `area` -> barycentric weights.
@@ -193,6 +208,7 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
             inside = (lA >= 0) & (lB >= 0) & (lC >= 0)
             if not inside.any():
                 continue
+            frags_inside += int(inside.sum())
 
             l0, l1, l2 = lA, lB, lC          # vertex 0=A, 1=B, 2=C
             frag_z = l0 * sz[0] + l1 * sz[1] + l2 * sz[2]
@@ -251,6 +267,16 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
             cregion = color[miny:maxy + 1, minx:maxx + 1]
             cregion[win] = linear_to_srgb(lit)[win]
             filled += int(win.sum())
+
+    if stats is not None:
+        stats.update({
+            "tris_total": len(tris_pos),
+            "tris_culled": tris_culled,
+            "tris_drawn": tris_drawn,
+            "frags_inside": frags_inside,
+            "frags_filled": filled,
+            "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+        })
 
     return (np.clip(color * 255, 0, 255).astype(np.uint8), depth, filled)
 
@@ -416,6 +442,55 @@ def _demo_mipmap(w, h, model_path="data/pusaka_model.obj", tex_path="data/relief
     print("wrote out/mipmap_off.ppm, out/mipmap_on.ppm, out/mipmap_diff.ppm")
 
 
+def _demo_pitfalls(w, h):
+    """Lab 2 Point 5: quantify two pitfall-driven fixes on Jam Gadang (data/mymodel.obj):
+    1) Back-face culling (Pitfall 12.6): fragment & triangle count reduction with identical output.
+    2) Inverse-transpose normal matrix (Pitfall 12.1 / 13.1): Lambert lighting under non-uniform scale."""
+    from metrics import psnr, ssim
+
+    mesh = load_obj("data/mymodel.obj")
+    tex = read_ppm("data/mytexture.ppm")
+    M = translate((0, 0, 0)) @ rot_y(35) @ scale((1.4, 1.4, 1.4))
+
+    st_off, st_on = {}, {}
+    col_off, _, _ = render(mesh, w=w, h=h, tex_u8=tex, model=M, cull_back=False, stats=st_off)
+    col_on, _, _ = render(mesh, w=w, h=h, tex_u8=tex, model=M, cull_back=True, stats=st_on)
+
+    frag_drop = (1.0 - st_on["frags_inside"] / st_off["frags_inside"]) * 100.0
+    tri_drop = (1.0 - st_on["tris_drawn"] / st_off["tris_drawn"]) * 100.0
+    print("=== Pitfall Fix 1: Back-face culling (data/mymodel.obj, CCW outward) ===")
+    print(f"cull_back=False: tris_drawn={st_off['tris_drawn']}/{st_off['tris_total']}, "
+          f"frags_inside={st_off['frags_inside']}, frags_filled={st_off['frags_filled']}, "
+          f"time={st_off['elapsed_ms']:.1f} ms")
+    print(f"cull_back=True : tris_drawn={st_on['tris_drawn']}/{st_on['tris_total']} "
+          f"(-{tri_drop:.1f}%), frags_inside={st_on['frags_inside']} (-{frag_drop:.1f}%), "
+          f"frags_filled={st_on['frags_filled']}, time={st_on['elapsed_ms']:.1f} ms")
+    print(f"image match    : PSNR={psnr(col_off, col_on)} dB, SSIM={ssim(col_off, col_on):.6f}")
+
+    # 2) Inverse-transpose normal matrix under non-uniform scale S(2.8, 0.45, 1.0)
+    M_nu = rot_y(35) @ scale((2.8, 0.45, 1.0))
+    col_naive, _, _ = render(mesh, w=w, h=h, tex_u8=tex, model=M_nu, cull_back=True,
+                             light_dir=(0.8, 0.4, 0.3), normal_mode="naive_m3")
+    col_invT, _, _ = render(mesh, w=w, h=h, tex_u8=tex, model=M_nu, cull_back=True,
+                            light_dir=(0.8, 0.4, 0.3), normal_mode="inv_transpose")
+    col_world, _, _ = render(mesh, w=w, h=h, tex_u8=tex, model=M_nu, cull_back=True,
+                             light_dir=(0.8, 0.4, 0.3), normal_mode="world")
+
+    os.makedirs("out", exist_ok=True)
+    write_ppm("out/pitfall_cull_off.ppm", col_off)
+    write_ppm("out/pitfall_cull_on.ppm", col_on)
+    write_ppm("out/pitfall_normal_naive.ppm", col_naive)
+    write_ppm("out/pitfall_normal_invT.ppm", col_invT)
+    ndiff = np.abs(col_naive.astype(np.int32) - col_invT.astype(np.int32))
+    write_ppm("out/pitfall_normal_diff.ppm", np.clip(ndiff * 6, 0, 255).astype(np.uint8))
+
+    print("\n=== Pitfall Fix 2: Inverse-transpose normal matrix on S(2.8, 0.45, 1.0) ===")
+    print(f"inv_transpose vs world truth: PSNR={psnr(col_invT, col_world)} dB, SSIM={ssim(col_invT, col_world):.6f}")
+    print(f"naive M[:3,:3] vs inv_transpose: PSNR={psnr(col_naive, col_invT):.1f} dB, "
+          f"SSIM={ssim(col_naive, col_invT):.4f}, mean|diff|={ndiff.mean():.2f}, max|diff|={int(ndiff.max())}")
+    print("wrote out/pitfall_cull_*.ppm and out/pitfall_normal_*.ppm")
+
+
 def _project(P, V, M, verts):
     from transforms import project
     return project(P, V, M, verts)
@@ -437,7 +512,9 @@ def main():
     ap.add_argument("--demo-overlap", action="store_true")
     ap.add_argument("--demo-perspective", action="store_true")
     ap.add_argument("--demo-mipmap", action="store_true")
+    ap.add_argument("--demo-pitfalls", action="store_true")
     ap.add_argument("--mipmap", action="store_true")
+    ap.add_argument("--cull", action="store_true")
     args = ap.parse_args()
 
     if args.demo_triangle:
@@ -449,14 +526,17 @@ def main():
     if args.demo_mipmap:
         _demo_mipmap(args.w, args.h, model_path=args.model or "data/pusaka_model.obj",
                      tex_path=args.tex); return
+    if args.demo_pitfalls:
+        _demo_pitfalls(args.w, args.h); return
 
     if not args.model:
         raise SystemExit("give --model, or --demo-triangle / --demo-overlap")
     mesh = load_obj(args.model)
     tex = read_ppm(args.tex) if args.tex and os.path.exists(args.tex) else None
     model = translate((0, 0, 0)) @ rot_y(35) @ scale((1.4, 1.4, 1.4))
+    st = {}
     col, dep, filled = render(mesh, w=args.w, h=args.h, tex_u8=tex, model=model,
-                              use_mipmap=args.mipmap)
+                              cull_back=args.cull, use_mipmap=args.mipmap, stats=st)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     write_ppm(args.out, col)
     fin = np.isfinite(dep)
