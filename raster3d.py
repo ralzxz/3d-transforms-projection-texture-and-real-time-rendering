@@ -73,9 +73,10 @@ def clip_triangle_near(vc, attrs):
 def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
            eye=(2.6, 2.0, 3.4), center=(0, 0.7, 0), fovy=45.0,
            near=1.0, far=14.0, light_dir=(0.4, 0.9, 0.6), ambient=0.15,
-           cull_back=False, depth_bits=None):
+           cull_back=False, depth_bits=None, perspective_correct=True):
     """depth_bits: if set, the stored depth is quantised to that many bits
-    (a low-precision depth buffer) -- used to make z-fighting reproducible."""
+    (a low-precision depth buffer) -- used to make z-fighting reproducible.
+    perspective_correct: if False, uses naive screen-space linear UV (PS1 warp)."""
     if model is None:
         model = np.eye(4)
     eye_pos = np.asarray(eye, float)
@@ -165,8 +166,12 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
             reg[win] = frag_z[win]
 
             if tex_lin is not None:
-                u_i = (l0 * uvw[0, 0] + l1 * uvw[1, 0] + l2 * uvw[2, 0]) / inv_w_i
-                v_i = (l0 * uvw[0, 1] + l1 * uvw[1, 1] + l2 * uvw[2, 1]) / inv_w_i
+                if perspective_correct:
+                    u_i = (l0 * uvw[0, 0] + l1 * uvw[1, 0] + l2 * uvw[2, 0]) / inv_w_i
+                    v_i = (l0 * uvw[0, 1] + l1 * uvw[1, 1] + l2 * uvw[2, 1]) / inv_w_i
+                else:
+                    u_i = l0 * cattr[0, 0] + l1 * cattr[1, 0] + l2 * cattr[2, 0]
+                    v_i = l0 * cattr[0, 1] + l1 * cattr[1, 1] + l2 * cattr[2, 1]
                 tex_rgb = sample_bilinear(tex_lin, u_i, v_i)     # (H,W,3) linear
             elif tri_colors is not None:
                 tex_rgb = np.ones((*lA.shape, 3)) * srgb_to_linear(
@@ -236,6 +241,54 @@ def _demo_overlap(w, h):
     print("wrote out/overlap.ppm")
 
 
+def _demo_perspective(w, h):
+    """Reproduce Example E4 (wL=1, wR=9 -> screen center u: 0.5 naive vs 0.1 pc)
+    and render both on a checkerboard wall/floor quad to show PS1 UV swimming."""
+    from objio import Mesh
+    from metrics import psnr, ssim
+
+    # 8x8 high-contrast checkerboard texture (64x64) so affine warping is unmistakable
+    n = 64
+    yy, xx = np.mgrid[0:n, 0:n]
+    cb = (((xx // 8) + (yy // 8)) % 2) == 0
+    tex = np.where(cb[..., None], np.array([240, 232, 210], np.uint8),
+                   np.array([38, 62, 108], np.uint8))
+
+    # Slanted wall/floor quad from wL=1 (z=-1, u=0) to wR=9 (z=-9, u=1)
+    pos = np.array([
+        [-0.95, -0.8, -1.0],
+        [ 8.55, -0.8, -9.0],
+        [ 8.55,  0.8, -9.0],
+        [-0.95,  0.8, -1.0],
+    ])
+    uv = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+    m = Mesh(pos, uv, [[0, 1, 2], [0, 2, 3]], [[0, 1, 2], [0, 2, 3]])
+
+    # Exact Example E4 numerical check on the horizontal midline (wL=1, wR=9)
+    P = perspective(90, w / h, 0.5, 20.0)
+    clip, ndc = _project(P, np.eye(4), np.eye(4), pos)
+    wL, wR = float(clip[0, 3]), float(clip[1, 3])
+    # At screen horizontal center (x = w/2, ndc_x = 0), screen barycentric weights are (0.5, 0.5)
+    u_naive = 0.5 * 0.0 + 0.5 * 1.0
+    u_pc = (0.5 * (0.0 / wL) + 0.5 * (1.0 / wR)) / (0.5 * (1.0 / wL) + 0.5 * (1.0 / wR))
+    print(f"Example E4: wL={wL:.1f}, wR={wR:.1f} -> at screen center (x={w/2:.0f}): "
+          f"u_naive = {u_naive:.6f} vs u_perspective_correct = {u_pc:.6f}")
+
+    cam = dict(eye=(0, 0, 0), center=(0, 0, -1), fovy=90.0, near=0.5, far=20.0,
+               cull_back=False, light_dir=(0, 0, 1), ambient=1.0)
+    col_naive, _, f_n = render(m, w=w, h=h, tex_u8=tex, perspective_correct=False, **cam)
+    col_persp, _, f_p = render(m, w=w, h=h, tex_u8=tex, perspective_correct=True, **cam)
+    os.makedirs("out", exist_ok=True)
+    write_ppm("out/e4_naive.ppm", col_naive)
+    write_ppm("out/e4_persp.ppm", col_persp)
+    diff = np.abs(col_naive.astype(np.int32) - col_persp.astype(np.int32))
+    write_ppm("out/e4_diff.ppm", np.clip(diff * 4, 0, 255).astype(np.uint8))
+    print(f"rendered {w}x{h} (fragments: {f_n}/{f_p})  "
+          f"SSIM(naive, persp)={ssim(col_naive, col_persp):.3f}  "
+          f"PSNR={psnr(col_naive, col_persp):.1f} dB")
+    print("wrote out/e4_naive.ppm, out/e4_persp.ppm, out/e4_diff.ppm")
+
+
 def _project(P, V, M, verts):
     from transforms import project
     return project(P, V, M, verts)
@@ -255,12 +308,15 @@ def main():
     ap.add_argument("--out", default="out/temple_raster.ppm")
     ap.add_argument("--demo-triangle", action="store_true")
     ap.add_argument("--demo-overlap", action="store_true")
+    ap.add_argument("--demo-perspective", action="store_true")
     args = ap.parse_args()
 
     if args.demo_triangle:
         _demo_triangle(args.w, args.h); return
     if args.demo_overlap:
         _demo_overlap(args.w, args.h); return
+    if args.demo_perspective:
+        _demo_perspective(args.w, args.h); return
 
     if not args.model:
         raise SystemExit("give --model, or --demo-triangle / --demo-overlap")
