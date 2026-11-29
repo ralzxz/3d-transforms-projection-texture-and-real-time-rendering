@@ -37,6 +37,43 @@ def sample_bilinear(tex_lin, u, v):
     return top * (1 - fy) + bot * fy
 
 
+def build_mipmap_pyramid(tex_lin, levels=4):
+    """Gamma-correct 2x2 box downscale pyramid in linear light (Module 1)."""
+    mips = [tex_lin]
+    cur = tex_lin
+    for _ in range(levels - 1):
+        h, w = cur.shape[:2]
+        if h < 2 or w < 2:
+            break
+        hc, wc = (h // 2) * 2, (w // 2) * 2
+        c = cur[:hc, :wc]
+        cur = 0.25 * (c[0::2, 0::2] + c[0::2, 1::2] + c[1::2, 0::2] + c[1::2, 1::2])
+        mips.append(cur)
+    return mips
+
+
+def sample_trilinear(mips, u, v, lod):
+    """Trilinear mipmap sampling across adjacent box-filtered linear-light levels."""
+    max_lvl = len(mips) - 1
+    lod = np.clip(lod, 0.0, float(max_lvl))
+    l0 = np.floor(lod).astype(int)
+    l1 = np.minimum(l0 + 1, max_lvl)
+    t = (lod - l0)[..., None]
+    c0 = np.zeros((*u.shape, 3), dtype=np.float64)
+    c1 = np.zeros((*u.shape, 3), dtype=np.float64)
+    for lvl in range(len(mips)):
+        m0 = l0 == lvl
+        m1 = l1 == lvl
+        if not (m0.any() or m1.any()):
+            continue
+        sampled = sample_bilinear(mips[lvl], u, v)
+        if m0.any():
+            c0[m0] = sampled[m0]
+        if m1.any():
+            c1[m1] = sampled[m1]
+    return c0 * (1.0 - t) + c1 * t
+
+
 # ---------------------------------------------------------------- near clipping
 def clip_triangle_near(vc, attrs):
     """Sutherland-Hodgman clip one triangle (clip-space vc: (3,4)) against the
@@ -73,10 +110,12 @@ def clip_triangle_near(vc, attrs):
 def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
            eye=(2.6, 2.0, 3.4), center=(0, 0.7, 0), fovy=45.0,
            near=1.0, far=14.0, light_dir=(0.4, 0.9, 0.6), ambient=0.15,
-           cull_back=False, depth_bits=None, perspective_correct=True):
+           cull_back=False, depth_bits=None, perspective_correct=True,
+           use_mipmap=False, mip_levels=4):
     """depth_bits: if set, the stored depth is quantised to that many bits
     (a low-precision depth buffer) -- used to make z-fighting reproducible.
-    perspective_correct: if False, uses naive screen-space linear UV (PS1 warp)."""
+    perspective_correct: if False, uses naive screen-space linear UV (PS1 warp).
+    use_mipmap: if True, builds a gamma-correct mip pyramid and uses trilinear LOD."""
     if model is None:
         model = np.eye(4)
     eye_pos = np.asarray(eye, float)
@@ -90,8 +129,11 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
     L = np.asarray(light_dir, float); L = L / np.linalg.norm(L)
 
     tex_lin = None
+    mips = None
     if tex_u8 is not None:
         tex_lin = srgb_to_linear(tex_u8.astype(np.float64) / 255.0)
+        if use_mipmap:
+            mips = build_mipmap_pyramid(tex_lin, levels=mip_levels)
 
     color = np.zeros((h, w, 3), np.float64)
     depth = np.full((h, w), np.inf)
@@ -172,7 +214,33 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
                 else:
                     u_i = l0 * cattr[0, 0] + l1 * cattr[1, 0] + l2 * cattr[2, 0]
                     v_i = l0 * cattr[0, 1] + l1 * cattr[1, 1] + l2 * cattr[2, 1]
-                tex_rgb = sample_bilinear(tex_lin, u_i, v_i)     # (H,W,3) linear
+                if mips is not None:
+                    dl0_dx, dl0_dy = -(cy - by) / area, (cx - bx) / area
+                    dl1_dx, dl1_dy = -(ay - cy) / area, (ax - cx) / area
+                    dl2_dx, dl2_dy = -dl0_dx - dl1_dx, -dl0_dy - dl1_dy
+                    if perspective_correct:
+                        duw_dx = dl0_dx * uvw[0, 0] + dl1_dx * uvw[1, 0] + dl2_dx * uvw[2, 0]
+                        duw_dy = dl0_dy * uvw[0, 0] + dl1_dy * uvw[1, 0] + dl2_dy * uvw[2, 0]
+                        dvw_dx = dl0_dx * uvw[0, 1] + dl1_dx * uvw[1, 1] + dl2_dx * uvw[2, 1]
+                        dvw_dy = dl0_dy * uvw[0, 1] + dl1_dy * uvw[1, 1] + dl2_dy * uvw[2, 1]
+                        dq_dx = dl0_dx * inv_w[0] + dl1_dx * inv_w[1] + dl2_dx * inv_w[2]
+                        dq_dy = dl0_dy * inv_w[0] + dl1_dy * inv_w[1] + dl2_dy * inv_w[2]
+                        du_dx = (duw_dx - u_i * dq_dx) / inv_w_i
+                        du_dy = (duw_dy - u_i * dq_dy) / inv_w_i
+                        dv_dx = (dvw_dx - v_i * dq_dx) / inv_w_i
+                        dv_dy = (dvw_dy - v_i * dq_dy) / inv_w_i
+                    else:
+                        du_dx = dl0_dx * cattr[0, 0] + dl1_dx * cattr[1, 0] + dl2_dx * cattr[2, 0]
+                        du_dy = dl0_dy * cattr[0, 0] + dl1_dy * cattr[1, 0] + dl2_dy * cattr[2, 0]
+                        dv_dx = dl0_dx * cattr[0, 1] + dl1_dx * cattr[1, 1] + dl2_dx * cattr[2, 1]
+                        dv_dy = dl0_dy * cattr[0, 1] + dl1_dy * cattr[1, 1] + dl2_dy * cattr[2, 1]
+                    H0, W0 = tex_lin.shape[:2]
+                    rho_x = np.hypot(W0 * du_dx, H0 * dv_dx)
+                    rho_y = np.hypot(W0 * du_dy, H0 * dv_dy)
+                    lod = np.log2(np.maximum(np.maximum(rho_x, rho_y), 1e-8))
+                    tex_rgb = sample_trilinear(mips, u_i, v_i, lod)
+                else:
+                    tex_rgb = sample_bilinear(tex_lin, u_i, v_i)     # (H,W,3) linear
             elif tri_colors is not None:
                 tex_rgb = np.ones((*lA.shape, 3)) * srgb_to_linear(
                     np.asarray(tri_colors[fi], float) / 255.0)
@@ -289,6 +357,65 @@ def _demo_perspective(w, h):
     print("wrote out/e4_naive.ppm, out/e4_persp.ppm, out/e4_diff.ppm")
 
 
+def _hf_energy(img_u8, mask):
+    """Mean squared screen-space gradient inside masked pixels (high-freq aliasing proxy)."""
+    lum = (0.2126 * img_u8[..., 0] + 0.7152 * img_u8[..., 1] + 0.0722 * img_u8[..., 2]) / 255.0
+    gx = np.diff(lum, axis=1)
+    gy = np.diff(lum, axis=0)
+    mx = mask[:, :-1] & mask[:, 1:]
+    my = mask[:-1, :] & mask[1:, :]
+    return 0.5 * (float(np.mean(gx[mx] ** 2)) + float(np.mean(gy[my] ** 2)))
+
+
+def _demo_mipmap(w, h, model_path="data/pusaka_model.obj", tex_path="data/relief.ppm"):
+    """Build 4-level gamma-correct mip pyramid and compare distant temple renders
+    with and without mipmapping (high-frequency aliasing energy + temporal shimmer)."""
+    from metrics import psnr, ssim
+
+    mesh = load_obj(model_path)
+    tex = read_ppm(tex_path)
+    tex_lin = srgb_to_linear(tex.astype(np.float64) / 255.0)
+    mips = build_mipmap_pyramid(tex_lin, levels=4)
+    print("4-level mipmap pyramid shapes:", [m.shape[:2] for m in mips])
+
+    M = translate((0, 0, 0)) @ rot_y(35) @ scale((1.4, 1.4, 1.4))
+    far_eye = (11.5, 8.8, 15.0)
+    far_eye_jitter = (11.58, 8.8, 15.0)   # tiny camera shift to measure temporal shimmer
+    cam = dict(model=M, center=(0, 0.7, 0), near=1.0, far=40.0)
+
+    col_off, dep_off, f_off = render(mesh, w=w, h=h, tex_u8=tex, eye=far_eye,
+                                     use_mipmap=False, **cam)
+    col_on, _, f_on = render(mesh, w=w, h=h, tex_u8=tex, eye=far_eye,
+                             use_mipmap=True, mip_levels=4, **cam)
+
+    # Shimmer test (frame B with tiny sub-pixel eye shift)
+    col_off_b, _, _ = render(mesh, w=w, h=h, tex_u8=tex, eye=far_eye_jitter,
+                             use_mipmap=False, **cam)
+    col_on_b, _, _ = render(mesh, w=w, h=h, tex_u8=tex, eye=far_eye_jitter,
+                            use_mipmap=True, mip_levels=4, **cam)
+
+    mask = np.isfinite(dep_off)
+    hf_off = _hf_energy(col_off, mask)
+    hf_on = _hf_energy(col_on, mask)
+
+    shimmer_off = float(np.mean(np.abs(col_off.astype(float) - col_off_b.astype(float))[mask]))
+    shimmer_on = float(np.mean(np.abs(col_on.astype(float) - col_on_b.astype(float))[mask]))
+
+    os.makedirs("out", exist_ok=True)
+    write_ppm("out/mipmap_off.ppm", col_off)
+    write_ppm("out/mipmap_on.ppm", col_on)
+    diff = np.abs(col_off.astype(np.int32) - col_on.astype(np.int32))
+    write_ppm("out/mipmap_diff.ppm", np.clip(diff * 6, 0, 255).astype(np.uint8))
+
+    print(f"distant render {w}x{h} (eye={far_eye}, filled={f_off}/{f_on})")
+    print(f"high-freq gradient energy (interior): off={hf_off:.6f} -> on={hf_on:.6f} "
+          f"({(1.0 - hf_on / hf_off) * 100:.1f}% reduction)")
+    print(f"temporal shimmer mean |dI| (eye +0.08x): off={shimmer_off:.2f} (PSNR={psnr(col_off, col_off_b):.1f} dB) "
+          f"-> on={shimmer_on:.2f} (PSNR={psnr(col_on, col_on_b):.1f} dB)")
+    print(f"compare off vs on: PSNR={psnr(col_off, col_on):.1f} dB, SSIM={ssim(col_off, col_on):.3f}")
+    print("wrote out/mipmap_off.ppm, out/mipmap_on.ppm, out/mipmap_diff.ppm")
+
+
 def _project(P, V, M, verts):
     from transforms import project
     return project(P, V, M, verts)
@@ -309,6 +436,8 @@ def main():
     ap.add_argument("--demo-triangle", action="store_true")
     ap.add_argument("--demo-overlap", action="store_true")
     ap.add_argument("--demo-perspective", action="store_true")
+    ap.add_argument("--demo-mipmap", action="store_true")
+    ap.add_argument("--mipmap", action="store_true")
     args = ap.parse_args()
 
     if args.demo_triangle:
@@ -317,13 +446,17 @@ def main():
         _demo_overlap(args.w, args.h); return
     if args.demo_perspective:
         _demo_perspective(args.w, args.h); return
+    if args.demo_mipmap:
+        _demo_mipmap(args.w, args.h, model_path=args.model or "data/pusaka_model.obj",
+                     tex_path=args.tex); return
 
     if not args.model:
         raise SystemExit("give --model, or --demo-triangle / --demo-overlap")
     mesh = load_obj(args.model)
     tex = read_ppm(args.tex) if args.tex and os.path.exists(args.tex) else None
     model = translate((0, 0, 0)) @ rot_y(35) @ scale((1.4, 1.4, 1.4))
-    col, dep, filled = render(mesh, w=args.w, h=args.h, tex_u8=tex, model=model)
+    col, dep, filled = render(mesh, w=args.w, h=args.h, tex_u8=tex, model=model,
+                              use_mipmap=args.mipmap)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     write_ppm(args.out, col)
     fin = np.isfinite(dep)
