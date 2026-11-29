@@ -11,6 +11,8 @@ renderer (`web/`) is Three.js and is the GitHub Pages deliverable.
 vectors, pre-multiply (`p' = M @ p`), chains right-to-left; right-handed;
 camera looks down `-z`; NDC `[-1,1]^3`, near at `z=-1`; viewport flips `y`.
 
+**Live WebGL Demo (GitHub Pages):** <https://ralzxz.github.io/3d-transforms-projection-texture-and-real-time-rendering/web/>
+
 ## Quick start
 
 ```bash
