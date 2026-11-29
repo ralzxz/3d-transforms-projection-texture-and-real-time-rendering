@@ -249,6 +249,7 @@ def _viewport(ndc, w, h):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model")
+    ap.add_argument("--tex", default="data/relief.ppm")
     ap.add_argument("--w", type=int, default=512)
     ap.add_argument("--h", type=int, default=512)
     ap.add_argument("--out", default="out/temple_raster.ppm")
@@ -264,7 +265,7 @@ def main():
     if not args.model:
         raise SystemExit("give --model, or --demo-triangle / --demo-overlap")
     mesh = load_obj(args.model)
-    tex = read_ppm("data/relief.ppm") if os.path.exists("data/relief.ppm") else None
+    tex = read_ppm(args.tex) if args.tex and os.path.exists(args.tex) else None
     model = translate((0, 0, 0)) @ rot_y(35) @ scale((1.4, 1.4, 1.4))
     col, dep, filled = render(mesh, w=args.w, h=args.h, tex_u8=tex, model=model)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
