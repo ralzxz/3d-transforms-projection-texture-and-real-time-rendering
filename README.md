@@ -79,6 +79,17 @@ npx serve .   # open http://localhost:3000/web/  (Three.js, OrbitControls, Expor
 
 ## Verified
 
+### Local Toolchain (Lab 1)
+
+| Component | Version / Detail | Date | Notes |
+|---|---|---|---|
+| OS | Windows 11 Home (`10.0.26300`, `AMD64`) | 2026-11-29 | Local workstation |
+| Python + NumPy | Python `3.14.0` (`.venv`), NumPy `2.5.5`, Pillow `13.0.0` | 2026-11-29 | `.venv\Scripts\python.exe` (`Pillow` optional cross-check) |
+| Node.js / npm | Node `v24.21.0`, npm `11.19.0` | 2026-11-29 | For `npx serve .` |
+| Browser + Three.js | Brave `158.1.100.59` + Three.js `0.160.0` | 2026-11-29 | `three@0.160.0` pinned in `web/index.html`; browser render check pending Lab 3 |
+
+### Starter Reference Baseline
+
 | Item | Status | Date | Toolchain |
 |---|---|---|---|
 | `Module3_EN.tex` compiles | **yes** -- Tectonic 0.17.0, no overfull hbox > ~15 pt | 2026-09-04 | Windows 11 |
