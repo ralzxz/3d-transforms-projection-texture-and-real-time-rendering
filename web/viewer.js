@@ -1,4 +1,4 @@
-/* Module 3 -- real-time textured temple in Three.js.
+/* Module 3 -- real-time textured Jam Gadang in Three.js.
  *
  * Camera, model matrix, light and colour management are set to MATCH
  * raster3d.py / raytrace.py so `compare.py` is meaningful.
@@ -8,6 +8,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
 
 const W = 512, H = 512;
+const DEFAULT_EYE = [2.6, 2.0, 3.4];
+const DEFAULT_TARGET = [0, 0.7, 0];
 const canvas = document.getElementById("c");
 
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
@@ -20,25 +22,36 @@ scene.background = new THREE.Color(0x000000);
 
 // --- camera: exactly raster3d.render() defaults ---
 const camera = new THREE.PerspectiveCamera(45, W / H, 1.0, 14.0);
-camera.position.set(2.6, 2.0, 3.4);
+camera.position.set(...DEFAULT_EYE);
 const controls = new OrbitControls(camera, canvas);
-controls.target.set(0, 0.7, 0);
+controls.target.set(...DEFAULT_TARGET);
 controls.update();
 
 // --- lights: ambient 0.15 + one directional along (0.4, 0.9, 0.6) ---
-scene.add(new THREE.AmbientLight(0xffffff, 0.15));
-const sun = new THREE.DirectionalLight(0xffffff, 0.85);
+// Three.js r160 uses physical light units (WebGLLights sets scaleFactor = 1 for both
+// AmbientLight and DirectionalLight, while BRDF_Lambert divides both by PI),
+// so scale both intensities by PI to match raster3d.py's `0.15 + 0.85 * max(0, dot(N, L))`.
+scene.add(new THREE.AmbientLight(0xffffff, 0.15 * Math.PI));
+const sun = new THREE.DirectionalLight(0xffffff, 0.85 * Math.PI);
 sun.position.set(0.4, 0.9, 0.6);
 scene.add(sun);
 
 // --- parse a binary P6 PPM into a DataTexture (Three.js has no PPM loader) ---
 async function loadPPMTexture(url) {
-  const buf = new Uint8Array(await (await fetch(url)).arrayBuffer());
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
+  const buf = new Uint8Array(await resp.arrayBuffer());
   let p = 0;
   const tok = () => {
-    while (/\s/.test(String.fromCharCode(buf[p]))) p++;
+    while (p < buf.length) {
+      if (/\s/.test(String.fromCharCode(buf[p]))) { p++; continue; }
+      if (buf[p] === 35) { while (p < buf.length && buf[p] !== 10) p++; continue; }
+      break;
+    }
     let s = "";
-    while (!/\s/.test(String.fromCharCode(buf[p]))) s += String.fromCharCode(buf[p++]);
+    while (p < buf.length && !/\s/.test(String.fromCharCode(buf[p]))) {
+      s += String.fromCharCode(buf[p++]);
+    }
     return s;
   };
   if (tok() !== "P6") throw new Error("not a P6 PPM");
@@ -53,6 +66,8 @@ async function loadPPMTexture(url) {
   }
   const tex = new THREE.DataTexture(rgba, w, h, THREE.RGBAFormat);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
   tex.flipY = true;                            // OBJ vt origin is bottom-left
   tex.needsUpdate = true;
   return tex;
@@ -60,8 +75,8 @@ async function loadPPMTexture(url) {
 
 let mesh;
 Promise.all([
-  new OBJLoader().loadAsync("../data/pusaka_model.obj"),
-  loadPPMTexture("../data/relief.ppm"),
+  new OBJLoader().loadAsync("../data/mymodel.obj"),
+  loadPPMTexture("../data/mytexture.ppm"),
 ]).then(([obj, tex]) => {
   const mat = new THREE.MeshLambertMaterial({ map: tex, side: THREE.DoubleSide });
   obj.traverse((c) => { if (c.isMesh) c.material = mat; });
@@ -82,6 +97,12 @@ function animate() {
 }
 animate();
 
+document.getElementById("reset").addEventListener("click", () => {
+  camera.position.set(...DEFAULT_EYE);
+  controls.target.set(...DEFAULT_TARGET);
+  controls.update();
+});
+
 document.getElementById("wire").addEventListener("click", () => {
   mesh?.traverse((c) => { if (c.isMesh) c.material.wireframe = !c.material.wireframe; });
 });
@@ -99,7 +120,9 @@ document.getElementById("export").addEventListener("click", () => {
     }
   const header = new TextEncoder().encode(`P6\n${W} ${H}\n255\n`);
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([header, body]));
-  a.download = "temple_three.ppm";
+  const url = URL.createObjectURL(new Blob([header, body]));
+  a.href = url;
+  a.download = "mymodel_three.ppm";
   a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 });

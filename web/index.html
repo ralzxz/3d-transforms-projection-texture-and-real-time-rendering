@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Pusaka3D &mdash; Module 3: Textured Temple (Three.js)</title>
+<title>Pusaka3D &mdash; Module 3: Jam Gadang (Three.js)</title>
 <style>
   :root { color-scheme: light dark; }
   body { margin: 0; font: 14px/1.5 system-ui, sans-serif; background: #12121a; color: #e8e8ef; }
@@ -24,8 +24,8 @@
 </head>
 <body>
 <header>
-  <h1>Pusaka3D &mdash; Textured Temple, real-time (Module 3)</h1>
-  <p>The SAME <code>data/pusaka_model.obj</code> + <code>data/relief.ppm</code> that
+  <h1>Pusaka3D &mdash; Jam Gadang, real-time (Module 3)</h1>
+  <p>The SAME <code>data/mymodel.obj</code> + <code>data/mytexture.ppm</code> that
      <code>raster3d.py</code> and <code>raytrace.py</code> render from scratch.
      Three.js does the MVP stack, the w-divide, the z-buffer, and
      perspective-correct texturing on the GPU. Drag to orbit.</p>
@@ -34,10 +34,11 @@
   <canvas id="c" width="512" height="512"></canvas>
   <div>
     <button id="export">Export PPM (512&times;512)</button>
+    <button id="reset">Reset camera</button>
     <button id="wire">Toggle wireframe</button>
   </div>
   <p class="hint">Export at the <em>same</em> camera as your NumPy render, then
-     <code>python compare.py out/temple_raster.ppm web/temple_three.ppm</code> &mdash;
+     <code>python compare.py out/mymodel_raster.ppm web/mymodel_three.ppm</code> &mdash;
      expect ~30&nbsp;dB with the residual on anti-aliased silhouette edges, not
      in the interior (a transform bug would shift a whole region).</p>
 </div>

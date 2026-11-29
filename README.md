@@ -76,6 +76,11 @@ npx serve .   # open http://localhost:3000/web/  (Three.js, OrbitControls, Expor
 - The committed fallback model is **180 triangles**, not the plan's ~800 (a
   light blockout; students' own models are >= 200) -- noted in the course plan
   deviations.
+- **Custom heritage model (Lab 1.2)**: `data/mymodel.obj` (590 triangles,
+  Jam Gadang Bukittinggi) + `data/mytexture.ppm` (1024x1024 procedural atlas),
+  generated via **Pascal Editor** (MIT license / free tier) in
+  `pascal-editor/jam-gadang-export.py` and converted to Modul 3 OBJ + P6 PPM
+  conventions by `pascal-editor/export_to_modul3.py`.
 
 ## Verified
 
