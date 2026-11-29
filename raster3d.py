@@ -108,11 +108,57 @@ def clip_triangle_near(vc, attrs):
 
 
 # --------------------------------------------------------------- the rasteriser
+def _ortho_matrix(half_w, half_h, near, far):
+    O = np.eye(4)
+    O[0, 0] = 1.0 / half_w
+    O[1, 1] = 1.0 / half_h
+    O[2, 2] = -2.0 / (far - near)
+    O[2, 3] = -(far + near) / (far - near)
+    return O
+
+
+def _build_shadow_map(light_ndc, tris_pos, res=512):
+    """Pass 1: orthographic depth-only rasterisation from light direction."""
+    sdepth = np.full((res, res), np.inf)
+    for fi in range(len(tris_pos)):
+        lndc = light_ndc[tris_pos[fi]]
+        sx = (lndc[:, 0] * 0.5 + 0.5) * res
+        sy = (1.0 - (lndc[:, 1] * 0.5 + 0.5)) * res
+        sz = lndc[:, 2]
+        minx = max(0, int(np.floor(sx.min())))
+        maxx = min(res - 1, int(np.ceil(sx.max())))
+        miny = max(0, int(np.floor(sy.min())))
+        maxy = min(res - 1, int(np.ceil(sy.max())))
+        if minx > maxx or miny > maxy:
+            continue
+        ax, ay = sx[0], sy[0]
+        bx, by = sx[1], sy[1]
+        cx, cy = sx[2], sy[2]
+        area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if area == 0:
+            continue
+        ys, xs = np.mgrid[miny:maxy + 1, minx:maxx + 1]
+        px = xs + 0.5; py = ys + 0.5
+        lA = ((cx - bx) * (py - by) - (cy - by) * (px - bx)) / area
+        lB = ((ax - cx) * (py - cy) - (ay - cy) * (px - cx)) / area
+        lC = 1.0 - lA - lB
+        inside = (lA >= 0) & (lB >= 0) & (lC >= 0)
+        if not inside.any():
+            continue
+        fz = lA * sz[0] + lB * sz[1] + lC * sz[2]
+        reg = sdepth[miny:maxy + 1, minx:maxx + 1]
+        win = inside & (fz < reg)
+        if win.any():
+            reg[win] = fz[win]
+    return sdepth
+
+
 def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
            eye=(2.6, 2.0, 3.4), center=(0, 0.7, 0), fovy=45.0,
            near=1.0, far=14.0, light_dir=(0.4, 0.9, 0.6), ambient=0.15,
            cull_back=False, depth_bits=None, perspective_correct=True,
-           use_mipmap=False, mip_levels=4, normal_mode="world", stats=None):
+           use_mipmap=False, mip_levels=4, normal_mode="world",
+           shadow=False, shadow_res=512, ground=False, stats=None):
     """depth_bits: if set, the stored depth is quantised to that many bits
     (a low-precision depth buffer) -- used to make z-fighting reproducible.
     perspective_correct: if False, uses naive screen-space linear UV (PS1 warp).
@@ -131,7 +177,33 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
 
     tris_pos = mesh.faces                      # (F,3) position idx
     tris_uv = mesh.triangle_uvs()              # (F,3,2)
+    n_mesh_tris = len(tris_pos)
+    if ground:
+        g_half, gy = 2.2, -0.001
+        g_world = np.array([
+            [-g_half, gy,  g_half],
+            [ g_half, gy,  g_half],
+            [ g_half, gy, -g_half],
+            [-g_half, gy, -g_half],
+        ], dtype=float)
+        g_clip = (P @ V @ np.c_[g_world, np.ones(4)].T).T
+        base_v = len(world)
+        world = np.vstack([world, g_world])
+        clip = np.vstack([clip, g_clip])
+        tris_pos = np.vstack([tris_pos, [[base_v, base_v + 1, base_v + 2],
+                                         [base_v, base_v + 2, base_v + 3]]])
+        tris_uv = np.concatenate([tris_uv, np.zeros((2, 3, 2))], axis=0)
+
     L = np.asarray(light_dir, float); L = L / np.linalg.norm(L)
+
+    shadow_map = None
+    light_ndc = None
+    if shadow:
+        l_ctr = np.asarray(center, float)
+        LV = look_at(l_ctr + L * 6.0, l_ctr)
+        LO = _ortho_matrix(2.6, 2.6, 0.5, 12.0)
+        light_ndc = (LO @ LV @ np.c_[world, np.ones(len(world))].T).T[:, :3]
+        shadow_map = _build_shadow_map(light_ndc, tris_pos[:n_mesh_tris], res=shadow_res)
 
     tex_lin = None
     mips = None
@@ -140,6 +212,7 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
         if use_mipmap:
             mips = build_mipmap_pyramid(tex_lin, levels=mip_levels)
 
+    ground_lin = srgb_to_linear(np.array([110.0, 112.0, 118.0]) / 255.0)
     color = np.zeros((h, w, 3), np.float64)
     depth = np.full((h, w), np.inf)
     filled = 0
@@ -152,7 +225,7 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
         vc = clip[vidx]                        # (3,4)
         # flat normal + Lambert term in world space
         wp = world[vidx]
-        if normal_mode == "world":
+        if normal_mode == "world" or fi >= n_mesh_tris:
             nrm = np.cross(wp[1] - wp[0], wp[2] - wp[0])
         else:
             op = mesh.positions[vidx]
@@ -165,11 +238,15 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
         # orient the normal toward the camera (shade the side we actually see)
         if nrm @ (eye_pos - wp[0]) < 0:
             nrm = -nrm
-        shade = ambient + (1 - ambient) * max(0.0, float(nrm @ L))
+        ndotl = max(0.0, float(nrm @ L))
+        shade = ambient + (1 - ambient) * ndotl
 
         uv = tris_uv[fi]                       # (3,2)
-        # attrs to carry through clipping: [u, v, 1] (1 -> becomes 1/w below)
-        attrs = np.c_[uv, np.ones(3)]
+        # attrs to carry through clipping: [u, v, 1] (+ light_ndc [lx, ly, lz] if shadow)
+        if shadow_map is not None:
+            attrs = np.c_[uv, np.ones(3), light_ndc[vidx]]
+        else:
+            attrs = np.c_[uv, np.ones(3)]
         for (cvc, cattr) in (clip_triangle_near(vc, attrs) or []):
             wv = cvc[:, 3]
             ndc = cvc[:, :3] / wv[:, None]
@@ -223,7 +300,9 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
                 continue
             reg[win] = frag_z[win]
 
-            if tex_lin is not None:
+            if fi >= n_mesh_tris:
+                tex_rgb = np.broadcast_to(ground_lin, (*lA.shape, 3))
+            elif tex_lin is not None:
                 if perspective_correct:
                     u_i = (l0 * uvw[0, 0] + l1 * uvw[1, 0] + l2 * uvw[2, 0]) / inv_w_i
                     v_i = (l0 * uvw[0, 1] + l1 * uvw[1, 1] + l2 * uvw[2, 1]) / inv_w_i
@@ -263,7 +342,21 @@ def render(mesh, *, w, h, tex_u8=None, model=None, tri_colors=None,
             else:
                 tex_rgb = np.ones((*lA.shape, 3)) * 0.7
 
-            lit = np.clip(tex_rgb * shade, 0, 1)
+            if shadow_map is not None and ndotl > 0.0:
+                lw = cattr[:, 3:6] * inv_w[:, None]
+                lx_i = (l0 * lw[0, 0] + l1 * lw[1, 0] + l2 * lw[2, 0]) / inv_w_i
+                ly_i = (l0 * lw[0, 1] + l1 * lw[1, 1] + l2 * lw[2, 1]) / inv_w_i
+                lz_i = (l0 * lw[0, 2] + l1 * lw[1, 2] + l2 * lw[2, 2]) / inv_w_i
+                sm_x = np.clip(np.floor((lx_i * 0.5 + 0.5) * shadow_res).astype(int), 0, shadow_res - 1)
+                sm_y = np.clip(np.floor((1.0 - (ly_i * 0.5 + 0.5)) * shadow_res).astype(int), 0, shadow_res - 1)
+                in_sm = (lx_i >= -1.0) & (lx_i <= 1.0) & (ly_i >= -1.0) & (ly_i <= 1.0)
+                bias = 0.004 + 0.008 * (1.0 - ndotl)
+                occluded = in_sm & (lz_i - bias > shadow_map[sm_y, sm_x])
+                shade_px = np.where(occluded, ambient, shade)[..., None]
+            else:
+                shade_px = shade
+
+            lit = np.clip(tex_rgb * shade_px, 0, 1)
             cregion = color[miny:maxy + 1, minx:maxx + 1]
             cregion[win] = linear_to_srgb(lit)[win]
             filled += int(win.sum())
@@ -515,6 +608,10 @@ def main():
     ap.add_argument("--demo-pitfalls", action="store_true")
     ap.add_argument("--mipmap", action="store_true")
     ap.add_argument("--cull", action="store_true")
+    ap.add_argument("--shadow", action="store_true")
+    ap.add_argument("--shadow-res", type=int, default=512)
+    ap.add_argument("--ground", action="store_true")
+    ap.add_argument("--light", nargs=3, type=float, default=(0.4, 0.9, 0.6))
     args = ap.parse_args()
 
     if args.demo_triangle:
@@ -536,7 +633,10 @@ def main():
     model = translate((0, 0, 0)) @ rot_y(35) @ scale((1.4, 1.4, 1.4))
     st = {}
     col, dep, filled = render(mesh, w=args.w, h=args.h, tex_u8=tex, model=model,
-                              cull_back=args.cull, use_mipmap=args.mipmap, stats=st)
+                              light_dir=tuple(args.light),
+                              cull_back=args.cull, use_mipmap=args.mipmap,
+                              shadow=args.shadow, shadow_res=args.shadow_res,
+                              ground=args.ground, stats=st)
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
     write_ppm(args.out, col)
     fin = np.isfinite(dep)
@@ -544,8 +644,9 @@ def main():
     write_ppm(args.out.replace("raster", "depth"),
               np.repeat((np.clip(dvis, 0, 1) * 255).astype(np.uint8)[..., None], 3, axis=2))
     print(f"model: {mesh.n_tris} triangles   framebuffer {args.w}x{args.h}")
-    print(f"filled fragments: {filled}   depth(ndc) range "
-          f"[{dep[fin].min():.3f}, {dep[fin].max():.3f}]" if fin.any() else "nothing drawn")
+    print((f"filled fragments: {filled}   depth(ndc) range "
+           f"[{dep[fin].min():.3f}, {dep[fin].max():.3f}]   "
+           f"time: {st['elapsed_ms']:.1f} ms") if fin.any() else "nothing drawn")
     print(f"wrote {args.out} and {args.out.replace('raster','depth')}")
 
 
