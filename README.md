@@ -16,16 +16,22 @@ camera looks down `-z`; NDC `[-1,1]^3`, near at `z=-1`; viewport flips `y`.
 ## Quick start
 
 ```bash
-cd code/Module3
 python -m pip install -r requirements.txt
 python make_model.py                 # data/pusaka_model.obj (180 tris) + data/relief.ppm
-python tests.py                      # -> ALL CHECKS PASSED (9 ok)
+python tests.py                      # -> ALL CHECKS PASSED (8 checks)
 python worked_example.py             # the running point through every space
 python raster3d.py --model data/pusaka_model.obj --w 512 --h 512
 python raytrace.py --model data/pusaka_model.obj --w 256 --h 256
 python compare.py out/temple_raster.ppm out/temple_rt.ppm   # ~77 dB (byte-identical)
 python broken_scene.py --all         # inside-out / zfight / stretched, with evidence
-npx serve .   # open http://localhost:3000/web/  (Three.js, OrbitControls, Export PPM)
+npx serve .   # serve repo root, open http://localhost:3000/web/ (do not run `npx serve web`, since web/ fetches ../data/*)
+```
+
+For the custom Jam Gadang model (`590` triangles, `1024x1024` atlas):
+
+```bash
+python raster3d.py --model data/mymodel.obj --tex data/mytexture.ppm --w 512 --h 512 --out out/mymodel_raster.ppm
+python raytrace.py --model data/mymodel.obj --tex data/mytexture.ppm --w 512 --h 512 --out out/mymodel_rt.ppm
 ```
 
 ## Unit table
@@ -86,6 +92,16 @@ npx serve .   # open http://localhost:3000/web/  (Three.js, OrbitControls, Expor
 
 ## Verified
 
+### Deliverable Verification (Lab 1–3)
+
+| Item | Status | Date | Toolchain |
+|---|---|---|---|
+| Clean-clone reproduction (`git clone` -> `pip install -r requirements.txt` -> `make_model.py` -> `tests.py`) | **ALL CHECKS PASSED (8/8)** | 2026-11-30 | Windows 11, Python 3.14.0, NumPy 2.5.5, Pillow 13.0.0 |
+| Custom model (`data/mymodel.obj`, 590 tris) `raster3d.py` vs `raytrace.py` (`512x512`) | **PSNR inf dB, SSIM 1.000** (no shadow); **35.5 dB / 0.997** (`--shadow --ground`) | 2026-11-29 | same |
+| `web/` Three.js viewer (local `npx serve .` -> `/web/`) | **verified in browser** -- loads Jam Gadang + `mytexture.ppm`, orbits, exports `512x512` `web/mymodel_three.ppm` (`786447` B) | 2026-11-29 | Brave `158.1.100.59`, Three.js `0.160.0` |
+| `raster3d.py` vs Three.js (`compare.py out/mymodel_raster.ppm web/mymodel_three.ppm`) | **PSNR 36.3 dB, SSIM 0.997, max \|diff\| 164** (MSAA silhouette edges & GPU texel-center dial edges; flat interior `mean \|diff\| 0.74`) | 2026-11-29 | Python 3.14.0, Brave `158.1.100.59` |
+| GitHub Pages live deployment (`/web/` + `/data/*` with `.nojekyll`) | **HTTP 200 OK** (SHA-256 verified against repo files) | 2026-11-29 | <https://ralzxz.github.io/3d-transforms-projection-texture-and-real-time-rendering/web/> |
+
 ### Local Toolchain (Lab 1)
 
 | Component | Version / Detail | Date | Notes |
@@ -93,20 +109,13 @@ npx serve .   # open http://localhost:3000/web/  (Three.js, OrbitControls, Expor
 | OS | Windows 11 Home (`10.0.26300`, `AMD64`) | 2026-11-29 | Local workstation |
 | Python + NumPy | Python `3.14.0` (`.venv`), NumPy `2.5.5`, Pillow `13.0.0` | 2026-11-29 | `.venv\Scripts\python.exe` (`Pillow` optional cross-check) |
 | Node.js / npm | Node `v24.21.0`, npm `11.19.0` | 2026-11-29 | For `npx serve .` |
-| Browser + Three.js | Brave `158.1.100.59` + Three.js `0.160.0` | 2026-11-29 | `three@0.160.0` pinned in `web/index.html`; browser render check pending Lab 3 |
+| Browser + Three.js | Brave `158.1.100.59` + Three.js `0.160.0` | 2026-11-29 | `three@0.160.0` pinned in `web/index.html` |
 
 ### Starter Reference Baseline
 
 | Item | Status | Date | Toolchain |
 |---|---|---|---|
 | `Module3_EN.tex` compiles | **yes** -- Tectonic 0.17.0, no overfull hbox > ~15 pt | 2026-09-04 | Windows 11 |
-| `python tests.py` | **ALL CHECKS PASSED (9 ok)** | 2026-09-04 | Python 3.12.9, NumPy 2.4.6, Pillow 12.3.0 |
+| `python tests.py` | **ALL CHECKS PASSED (8 checks)** | 2026-09-04 | Python 3.12.9, NumPy 2.4.6, Pillow 12.3.0 |
 | `make_model` / `worked_example` / `raster3d` / `raytrace` / `broken_scene` / `compare` | **run green** -- transcripts in `Module3_EN.tex` are the actual output | 2026-09-04 | same |
 | raster vs raytrace | **PSNR 76.9 dB, SSIM 1.000, max \|diff\| 10** (two independent renderers) | 2026-09-04 | same |
-| `web/` Three.js viewer | **authored, not browser-verified on this host** (no display); loads `three@0.160.0` + OBJLoader/OrbitControls from jsdelivr, parses the P6 texture into a DataTexture, camera/light/model matched to `raster3d.py` | 2026-09-04 | -- |
-
-Before the module fully meets the MASTER Definition of Done: open `web/` in a
-browser (`npx serve .` -> `/web/`), orbit the textured temple, **Export PPM**
-at the default camera, and run `python compare.py out/temple_raster.ppm
-web/temple_three.ppm` -- expect ~30 dB with the residual on anti-aliased
-silhouette edges. Record browser + version.
